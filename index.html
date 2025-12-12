@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>AI Gesture-Controlled 3D Particles (Three.js + MediaPipe)</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #050505; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; }
+        
+        /* UI Layer for Debugging and Instructions */
+        #ui-layer {
+            position: absolute; top: 15px; left: 15px; color: #00ff88;
+            background: rgba(0, 20, 10, 0.85); padding: 15px; border-radius: 10px;
+            pointer-events: none; border: 1px solid #00ff88;
+            width: 250px; box-shadow: 0 4px 12px rgba(0, 255, 136, 0.2);
+        }
+        h3 { margin-top: 0; color: #00ffff; }
+        .data-row { display: flex; justify-content: space-between; margin-bottom: 5px; font-weight: 500;}
+        .val { color: white; font-weight: bold; font-family: monospace; }
+        
+        /* Camera Preview for Feedback */
+        #cam-preview {
+            position: absolute; bottom: 15px; right: 15px;
+            width: 160px; height: 120px; background: black;
+            transform: scaleX(-1); border: 3px solid #00ffff; opacity: 0.7;
+            border-radius: 8px;
+        }
+        
+        canvas { display: block; }
+        video { display: none; }
+    </style>
+
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+</head>
+<body>
+
+<div id="ui-layer">
+    <h3>✨ AI Gesture Control Demo</h3>
+    <div class="data-row"><span>Current State:</span> <span id="debug-state" class="val">Waiting for Camera...</span></div>
+    <div class="data-row"><span>Shape:</span> <span id="debug-shape" class="val">Sphere</span></div>
+    <div class="data-row"><span>Expansion:</span> <span id="debug-exp" class="val">1.00</span></div>
+    <hr style="border-color: #004422">
+    <p style="margin:0; font-size: 0.9em;">
+        🖐 **Move Hand:** Rotate Scene & Color Shift.<br>
+        🤏 **Pinch:** Collapse Particles.<br>
+        ✊ **Closed Fist:** Switch Shape (Sphere, Heart, Flower).
+    </p>
+</div>
+
+<video id="input_video"></video>
+<canvas id="cam-preview"></canvas>
+
+<script>
+    // --- 1. CONFIGURATION & THREE.JS SETUP ---
+    const PARTICLE_COUNT = 15000;
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+    camera.position.z = 50;
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    document.body.appendChild(renderer.domElement);
+
+    // --- 2. PARTICLE SYSTEM & SHAPE DEFINITIONS ---
+    const geometry = new THREE.BufferGeometry();
+    const positions = new Float32Array(PARTICLE_COUNT * 3);
+    const targets = new Float32Array(PARTICLE_COUNT * 3); // Target positions for morphing
+    const colors = new Float32Array(PARTICLE_COUNT * 3);
+    
+    for(let i=0; i<PARTICLE_COUNT; i++) {
+        // Initial random positions
+        positions[i*3] = (Math.random()-0.5)*100;
+        positions[i*3+1] = (Math.random()-0.5)*100;
+        positions[i*3+2] = (Math.random()-0.5)*100;
+        // Set initial color
+        colors[i*3] = colors[i*3+1] = colors[i*3+2] = 0.5;
+    }
+    
+    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    
+    const material = new THREE.PointsMaterial({
+        size: 0.6, vertexColors: true, blending: THREE.AdditiveBlending,
+        depthTest: false, transparent: true, opacity: 0.8
+    });
+
+    const particles = new THREE.Points(geometry, material);
+    scene.add(particles);
+
+    const shapes = ['sphere', 'heart', 'flower'];
+    let shapeIndex = 0;
+    let currentShape = 'sphere';
+
+    function getShapePoint(type, theta, phi) {
+        if(type === 'heart') {
+            const x = 16 * Math.pow(Math.sin(theta), 3);
+            const y = 13 * Math.cos(theta) - 5 * Math.cos(2*theta) - 2 * Math.cos(3*theta) - Math.cos(4*theta);
+            return { x: x*1.2, y: y*1.2, z: (Math.random()-0.5)*10 };
+        } 
+        else if (type === 'flower') {
+            const rad = (Math.cos(4 * theta) + 2) * 15;
+            return { x: rad * Math.cos(theta), y: rad * Math.sin(theta), z: (Math.random()-0.5)*15 };
+        }
+        // Sphere default
+        const sr = 25;
+        return { 
+            x: sr * Math.sin(phi) * Math.cos(theta), 
+            y: sr * Math.sin(phi) * Math.sin(theta), 
+            z: sr * Math.cos(phi) 
+        };
+    }
+
+    function updateTargets() {
+        for(let i=0; i<PARTICLE_COUNT; i++) {
+            const theta = Math.random() * Math.PI * 2;
+            const phi = Math.acos(2 * Math.random() - 1);
+            const p = getShapePoint(currentShape, theta, phi);
+            targets[i*3] = p.x;
+            targets[i*3+1] = p.y;
+            targets[i*3+2] = p.z;
+        }
+    }
+    updateTargets();
+
+    // --- 3. ANIMATION LOOP ---
+    let globalExpansion = 1.0;
+    const transitionSpeed = 0.08;
+
+    function animate() {
+        requestAnimationFrame(animate);
+        
+        const pos = geometry.attributes.position.array;
+        
+        for(let i=0; i<PARTICLE_COUNT; i++) {
+            const ix = i*3;
+            // Lerp current position towards (target * expansion)
+            const targetX = targets[ix] * globalExpansion;
+            const targetY = targets[ix+1] * globalExpansion;
+            const targetZ = targets[ix+2] * globalExpansion;
+
+            pos[ix] += (targetX - pos[ix]) * transitionSpeed;
+            pos[ix+1] += (targetY - pos[ix+1]) * transitionSpeed;
+            pos[ix+2] += (targetZ - pos[ix+2]) * transitionSpeed;
+        }
+
+        geometry.attributes.position.needsUpdate = true;
+        renderer.render(scene, camera);
+        
+        // Idle rotation if no hand is detected
+        if (!document.getElementById('debug-state').innerText.includes("Hand")) {
+            particles.rotation.y += 0.002;
+        }
+    }
+    animate();
+
+    // --- 4. MEDIA PIPE / GESTURE CONTROL LOGIC ---
+    const videoElement = document.getElementById('input_video');
+    const previewCanvas = document.getElementById('cam-preview');
+    const ctx = previewCanvas.getContext('2d');
+    
+    // UI Elements
+    const elState = document.getElementById('debug-state');
+    const elExp = document.getElementById('debug-exp');
+    const elShape = document.getElementById('debug-shape');
+    let isFistLocked = false;
+
+    function onResults(results) {
+        // Draw video preview
+        ctx.clearRect(0, 0, 160, 120);
+        ctx.drawImage(results.image, 0, 0, 160, 120);
+        
+        if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+            const lm = results.multiHandLandmarks[0];
+            drawConnectors(ctx, lm, HAND_CONNECTIONS, {color: '#00FF00', lineWidth: 2});
+            drawLandmarks(ctx, lm, {color: '#FF0000', lineWidth: 1, radius: 2});
+
+            // 1. Calculate Hand Size (Wrist 0 to Middle Knuckle 9) for Scale Invariance
+            const handSize = Math.hypot(lm[0].x - lm[9].x, lm[0].y - lm[9].y);
+            
+            // 2. Calculate Pinch Distance (Thumb 4 to Index 8)
+            const pinchDist = Math.hypot(lm[4].x - lm[8].x, lm[4].y - lm[8].y);
+            
+            // 3. Normalized Ratio: The crucial fix for depth independence
+            const ratio = pinchDist / handSize; // Typically 0.2 (pinch) to 1.2 (open)
+
+            // 4. Fist Detection (Tip closer to wrist than knuckle)
+            let folded = 0;
+            [8, 12, 16, 20].forEach((tip) => {
+                const tipDist = Math.hypot(lm[tip].x - lm[0].x, lm[tip].y - lm[0].y);
+                const mcpDist = Math.hypot(lm[tip-3].x - lm[0].x, lm[tip-3].y - lm[0].y);
+                if (tipDist < mcpDist) folded++;
+            });
+            const isFist = folded >= 3;
+
+            // --- Apply Gesture Effects ---
+            
+            // A. Rotation & Color
+            const cx = (lm[9].x - 0.5) * 3;
+            const cy = -(lm[9].y - 0.5) * 3;
+            particles.rotation.y += (cx - particles.rotation.y) * 0.1;
+            particles.rotation.x += (cy - particles.rotation.x) * 0.1;
+            material.color.setHSL(lm[9].x, 1.0, 0.5); // Color shifts with X position
+
+            // B. Shape Switch (Fist)
+            if (isFist) {
+                if (!isFistLocked) {
+                    shapeIndex = (shapeIndex + 1) % shapes.length;
+                    currentShape = shapes[shapeIndex];
+                    updateTargets();
+                    elShape.innerText = currentShape.charAt(0).toUpperCase() + currentShape.slice(1);
+                    isFistLocked = true;
+                    setTimeout(() => isFistLocked = false, 1000); 
+                }
+                elState.innerText = "✊ FIST (Switching)";
+                elState.style.color = "orange";
+            } 
+            // C. Expansion/Collapse (Pinch)
+            else {
+                // Map the scale-invariant ratio to the expansion factor
+                let targetExp = THREE.MathUtils.mapLinear(ratio, 0.25, 1.2, 0.1, 2.0);
+                targetExp = THREE.MathUtils.clamp(targetExp, 0.1, 2.5);
+                
+                globalExpansion += (targetExp - globalExpansion) * 0.15; // Smooth update
+
+                if (ratio < 0.4) {
+                    elState.innerText = "🤏 PINCH (Collapse)";
+                    elState.style.color = "red";
+                } else {
+                    elState.innerText = "🖐 OPEN (Expand)";
+                    elState.style.color = "#00ff88";
+                }
+            }
+            
+            elExp.innerText = globalExpansion.toFixed(2);
+
+        } else {
+            elState.innerText = "No Hand Detected";
+            elState.style.color = "grey";
+            elExp.innerText = "1.00";
+            globalExpansion = 1.0;
+        }
+    }
+
+    // Initialize MediaPipe Hands
+    const hands = new Hands({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`});
+    hands.setOptions({
+        maxNumHands: 1,
+        modelComplexity: 1,
+        minDetectionConfidence: 0.6,
+        minTrackingConfidence: 0.6
+    });
+    hands.onResults(onResults);
+
+    // Initialize Camera
+    const cameraUtils = new Camera(videoElement, {
+        onFrame: async () => { await hands.send({image: videoElement}); },
+        width: 320, height: 240
+    });
+    cameraUtils.start();
+
+    // Handle Resize
+    window.addEventListener('resize', () => {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+</script>
+</body>
+</html>
